@@ -1,0 +1,67 @@
+/// The app: one editor, one note, and cuts that arrive in order. It keeps state and performs
+/// actions. It never decides, because each action needs a permit from the policy.
+namespace cutroom
+
+pub struct Desk {
+    pub cuts: Vec<u64>
+    pub at: u64 = 0
+    pub mark: Option<delivery.Cut> = .None
+    /// What was really done, oldest first.
+    pub log: Vec<delivery.Done> = []
+}
+
+/// Answers the policy's questions from the desk.
+pub layer Desk.Facts(cell: std.sync.Shared<std.sync.Mutex<Desk>>): delivery.Facts {
+    fn cuts_live() -> delivery.Cut { cell.with_mutex() { mut d => delivery.Cut { id: d.cuts[d.at] } } }
+    fn marks_of(_note: delivery.Note) -> Option<delivery.Cut> { cell.with_mutex() { mut d => d.mark } }
+}
+
+/// Performs what the policy permits. The note and cut come from the permit, not from the desk.
+pub layer Desk.Acts(cell: std.sync.Shared<std.sync.Mutex<Desk>>): delivery.Acts {
+    fn marks_set(move permit: delivery.MarksSet) {
+        let done = permit.spend()
+        cell.with_mutex() { mut d =>
+            if done is .MarksSet { cut, .. } { d.mark = .Some(cut) }
+            d.log.push(done)
+        }
+    }
+    fn cuts_advance(move permit: delivery.CutsAdvance) {
+        permit.spend()
+        cell.with_mutex() { mut d => d.at += 1; d.log.push(.CutsAdvance) }
+    }
+    fn delivery_send(move permit: delivery.DeliverySend) {
+        let done = permit.spend()
+        cell.with_mutex() { mut d => d.log.push(done) }
+    }
+    fn delivery_pause(move permit: delivery.DeliveryPause) {
+        let done = permit.spend()
+        cell.with_mutex() { mut d => d.log.push(done) }
+    }
+    fn delivery_refuse(move permit: delivery.DeliveryRefuse) {
+        let done = permit.spend()
+        cell.with_mutex() { mut d => d.log.push(done) }
+    }
+}
+
+/// Lends the desk to layers for the length of `body`, then puts it back.
+pub fn Desk.lend(mut d: Desk, body: std.sync.Shared<std.sync.Mutex<Desk>> -> () from { body }) {
+    let cell = std.sync.Shared.new_mutex<Desk>(std.mem.replace(mut d, Desk { cuts: [] }))
+    body(cell)
+    cell.with_mutex() { mut inner => std.mem.swap(mut d, mut inner) }
+    std.sync.Shared.release_mutex(move cell)
+}
+
+pub fn Desk.mark_live(mut d: Desk, note: delivery.Note) {
+    d.lend() { cell => provide { Desk.Facts(cell), Desk.Acts(cell) } { delivery.request_mark(note) } }
+}
+
+/// False when no later cut has arrived.
+pub fn Desk.replace_cut(mut d: Desk) -> bool {
+    if d.at + 1 >= d.cuts.len() { return false }
+    d.lend() { cell => provide { Desk.Acts(cell) } { delivery.request_replace() } }
+    true
+}
+
+pub fn Desk.send(mut d: Desk, note: delivery.Note) {
+    d.lend() { cell => provide { Desk.Facts(cell), Desk.Acts(cell) } { delivery.request_send(note) } }
+}

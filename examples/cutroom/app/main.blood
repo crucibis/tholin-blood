@@ -1,0 +1,27 @@
+namespace cutroom
+
+priv fn say(d: delivery.Done) -> str {
+    match d {
+        .MarksSet { cut, .. } => "marked cut ${cut.id}",
+        .CutsAdvance => "the next cut is live",
+        .DeliverySend { cut, .. } => "delivered with cut ${cut.id}",
+        .DeliveryPause { cut, .. } => "paused, because cut ${cut.id} is no longer live",
+        .DeliveryRefuse { .. } => "refused, because nothing is marked",
+    }
+}
+
+/// `cutroom mark replace send` plays those actions in the project where cut 1 replaces cut 2.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let desk = Desk { cuts: [2, 1] }
+    let note = delivery.Note { id: 1 }
+    for word in std.os.args() {
+        if word == "mark" { desk.mark_live(note) }
+        else if word == "send" { desk.send(note) }
+        else if word == "replace" {
+            if !desk.replace_cut() { std.sys.Stdio.eprintln("no later cut has arrived"); return 1 }
+        }
+        else { std.sys.Stdio.eprintln("expected mark, replace or send, got $word"); return 2 }
+        try { std.sys.Stdio.write_out("$word: ${say(desk.log[desk.log.len() - 1])}\n")? } catch { std.sys.IoError { .. } => return 1 }
+    }
+    0
+}

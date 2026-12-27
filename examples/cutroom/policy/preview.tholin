@@ -1,0 +1,43 @@
+words
+  event Request.reopen(note)
+    "someone reopens {note}"
+  value Cuts.live
+    "the live cut"
+  optional Marks.of(note)
+    "{note}'s marked cut"
+  effect Preview.show(note, cut)
+    "show {note} on {cut}"
+    done "{note} is shown on {cut}"
+  effect Preview.missing(note)
+    "show no preview for {note}"
+    done "{note} has no preview"
+
+  case Marks.of(note) is none
+    "{note} has no marked cut"
+  case Marks.of(note) == Cuts.live
+    "{note}'s marked cut is live"
+  case Marks.of(note) != Cuts.live
+    "{note}'s marked cut is no longer live"
+
+rule NoPreview
+  when someone reopens a note
+  if the note has no marked cut
+  then show no preview for the note
+
+rule ShowCurrent
+  when someone reopens a note
+  if the note's marked cut is live
+  then show the note on the note's marked cut
+
+rule ShowOriginal
+  when someone reopens a note
+  if the note's marked cut is no longer live
+  then show the note on the note's marked cut
+
+promise "Reopening always shows the revision the editor marked"
+  whenever a note is shown on a cut
+  then the cut is the note's marked cut
+
+promise "Only unmarked notes can lack a preview"
+  whenever a note has no preview
+  then the note has no marked cut

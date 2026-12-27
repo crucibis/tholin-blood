@@ -1,0 +1,22 @@
+[tools]
+"github:anomalyco/blood" = "0.0.24"
+
+[tasks.build]
+description = "Build the tholin compiler into bin/"
+dir = "{{config_root}}/tholin"
+run = "mkdir -p ../bin && blood build tholin.main -o ../bin/tholin"
+
+[tasks.gen]
+description = "Regenerate the example's Blood from its policies"
+depends = ["build"]
+run = "for f in examples/cutroom/policy/*.tholin; do bin/tholin build $f; done"
+
+[tasks.test]
+description = "Test the compiler, the example and what Blood must refuse"
+depends = ["build"]
+run = [
+  "cd tholin && blood check && blood test",
+  "for f in examples/cutroom/policy/*.tholin; do bin/tholin build $f --verify || exit 1; bin/tholin challenge $f || exit 1; done",
+  "cd examples/cutroom && blood check && blood test",
+  "scripts/refusals.sh",
+]

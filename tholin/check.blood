@@ -1,0 +1,180 @@
+/// Checks a policy against every case, promise and example it contains, then asks what its promises miss.
+namespace tholin
+
+/// One answer to `optional`, next to the current value.
+@derive(Copy, Eq)
+pub struct Situation { pub live: u64, pub saved: Option<u64> }
+
+/// What the rules did, with the value they did it with.
+@derive(Copy, Eq)
+pub struct Answer { pub effect: u64, pub value: Option<u64> }
+
+/// A rule whose effect is replaced, to see who notices.
+@derive(Copy, Eq)
+pub struct Swap { pub rule: u64, pub act: Action }
+
+pub fn Situation.case(s: Situation) -> Case {
+    match s.saved { .None => .Missing, .Some(v) if v == s.live => .Same, .Some(_) => .Changed }
+}
+
+pub fn case_name(p: Policy, c: Case) -> str {
+    match c {
+        .Missing => "${p.saved} is none",
+        .Same => "${p.saved} == ${p.current}",
+        .Changed => "${p.saved} != ${p.current}",
+    }
+}
+
+/// An event that names nothing can't ask about a saved value, so it has one situation.
+pub fn situations(e: Event) -> Vec<Situation> {
+    let out: Vec<Situation> = [Situation { live: 1, saved: .None }]
+    if e.keyed { out.push(Situation { live: 1, saved: .Some(1) }); out.push(Situation { live: 1, saved: .Some(2) }) }
+    out
+}
+
+priv fn matching(p: Policy, event: u64, s: Situation) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..p.rules.len() {
+        let r = p.rules[i]
+        let fits = match r.when { .None => true, .Some(c) => c == s.case() }
+        if r.event == event && fits { out.push(i) }
+    }
+    out
+}
+
+priv fn perform(act: Action, s: Situation) -> Answer {
+    let value: Option<u64> = match act.arg { .Current => .Some(s.live), .Saved => s.saved, _ => .None }
+    Answer { effect: act.effect, value }
+}
+
+/// Only call this once coverage has passed, so that exactly one rule matches.
+priv fn answer(p: Policy, event: u64, s: Situation, swap: Option<Swap>) -> Answer {
+    let at = matching(p, event, s)[0]
+    let act = match swap { .Some(w) if w.rule == at => w.act, _ => p.rules[at].act }
+    perform(act, s)
+}
+
+priv fn holds(c: Claim, s: Situation, a: Answer) -> bool {
+    match c {
+        .Holds { fact } => s.case() == fact,
+        .Value { is } => a.value == (if is == Arg.Current { Option.Some(s.live) } else { s.saved }),
+        .Did { effect, arg } => a.effect == effect && match arg {
+            .Current => a.value == Option.Some(s.live),
+            .Saved => a.value == s.saved,
+            _ => true,
+        },
+    }
+}
+
+priv fn applies(q: Promise, event: u64, s: Situation, a: Answer) -> bool {
+    let outcome = match q.outcome { .Some(e) => e == a.effect, .None => true }
+    let on = match q.event { .Some(e) => e == event, .None => true }
+    let guard = match q.guard { .Some(c) => c == s.case(), .None => true }
+    outcome && on && guard
+}
+
+priv fn kept(q: Promise, s: Situation, a: Answer) -> bool {
+    let n: u64 = 0
+    for c in q.claims { if holds(c, s, a) { n += 1 } }
+    if q.one_of { n == 1 } else { n == q.claims.len() }
+}
+
+priv fn broken_promise(p: Policy, swap: Option<Swap>) -> Option<Bad> {
+    for q in p.promises {
+        for e in 0..p.events.len() {
+            for s in situations(p.events[e]) {
+                let a = answer(p, e, s, swap)
+                if applies(q, e, s, a) && !kept(q, s, a) {
+                    return .Some(Bad { line: q.line, why: "promise \"${q.title}\" breaks when ${case_name(p, s.case())}, because ${p.events[e].path} does ${p.effects[a.effect].path}" })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn broken_story(p: Policy, swap: Option<Swap>) -> Option<Bad> {
+    for t in p.stories {
+        let at: u64 = 0
+        let saved: Option<u64> = .None
+        let last: Option<Answer> = .None
+        for e in t.events {
+            let a = answer(p, e, Situation { live: t.order[at], saved }, swap)
+            if Option.Some(a.effect) == p.store { saved = a.value }
+            if Option.Some(a.effect) == p.advance {
+                at += 1
+                if at >= t.order.len() { return .Some(Bad { line: t.line, why: "example \"${t.title}\" runs out of ${p.slot}s" }) }
+            }
+            last = .Some(a)
+        }
+        if last is .Some(a) && a.effect == t.effect && a.value == t.value { continue }
+        let got = if last is .Some(a) { said(p, a) } else { "nothing" }
+        return .Some(Bad { line: t.line, why: "example \"${t.title}\" ends with $got" })
+    }
+    .None
+}
+
+priv fn said(p: Policy, a: Answer) -> str {
+    let path = p.effects[a.effect].path.clone()
+    match a.value { .Some(v) => "$path with ${p.slot} $v", .None => path }
+}
+
+/// Every event has exactly one rule in every case, every promise is kept and used, every example ends as told.
+pub fn check(p: Policy) fails { Bad } {
+    for e in 0..p.events.len() {
+        for s in situations(p.events[e]) {
+            let found = matching(p, e, s)
+            let where_ = if p.events[e].keyed { " when ${case_name(p, s.case())}" } else { "" }
+            if found.is_empty() { fail Bad { line: 1, why: "no rule answers ${p.events[e].path}$where_" } }
+            if found.len() > 1 {
+                fail Bad { line: p.rules[found[1]].line, why: "rules ${p.rules[found[0]].name} and ${p.rules[found[1]].name} both answer ${p.events[e].path}$where_" }
+            }
+        }
+    }
+    if broken_promise(p, .None) is .Some(b) { fail b.clone() }
+    for q in p.promises {
+        let used = false
+        for e in 0..p.events.len() {
+            for s in situations(p.events[e]) { if applies(q, e, s, answer(p, e, s, .None)) { used = true } }
+        }
+        if !used { fail Bad { line: q.line, why: "promise \"${q.title}\" never applies" } }
+    }
+    if broken_story(p, .None) is .Some(b) { fail b.clone() }
+}
+
+/// Who noticed a replaced effect.
+@derive(Copy, Eq)
+pub enum Caught { Promise, Example, Nobody }
+
+pub struct Trial { pub rule: str, pub instead: str, pub caught: Caught }
+
+priv fn visible(p: Policy, w: Swap) -> bool {
+    let r = p.rules[w.rule]
+    for s in situations(p.events[r.event]) {
+        let fits = match r.when { .None => true, .Some(c) => c == s.case() }
+        if fits && perform(r.act, s) != perform(w.act, s) { return true }
+    }
+    false
+}
+
+/// Replaces each rule's effect with every other one that could be written there.
+pub fn challenge(p: Policy) -> Vec<Trial> {
+    let out: Vec<Trial> = []
+    for r in 0..p.rules.len() {
+        let rule = p.rules[r]
+        for e in 0..p.effects.len() {
+            let args: Vec<Arg> = match p.effects[e].arity { 0 => [Arg.None], 1 => [Arg.Key], _ => [Arg.Current, Arg.Saved] }
+            for arg in args {
+                let may_miss = !(rule.when is .Some(.Same) || rule.when is .Some(.Changed))
+                if arg == Arg.Saved && may_miss { continue }
+                if arg != Arg.None && !p.events[rule.event].keyed { continue }
+                let w = Swap { rule: r, act: Action { effect: e, arg } }
+                if !visible(p, w) { continue }
+                let caught: Caught = if broken_promise(p, .Some(w)) is .Some(_) { .Promise } else if broken_story(p, .Some(w)) is .Some(_) { .Example } else { .Nobody }
+                let with_ = match arg { .Current => " with ${p.current}", .Saved => " with ${p.saved}", _ => "" }
+                out.push(Trial { rule: rule.name.clone(), instead: "${p.effects[e].path}$with_", caught })
+            }
+        }
+    }
+    out
+}

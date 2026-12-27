@@ -1,0 +1,83 @@
+/// tholin: turn reviewed sentences into Blood that an app can't act without.
+namespace tholin
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(positional: true, help: "check, challenge or build")
+    verb: str,
+    @cli.Command(positional: true, help: "a .tholin policy")
+    file: str,
+    @cli.Command(help: "with build: fail if the generated files are out of date, and write nothing")
+    verify: bool,
+}
+
+/// Exit 0 when the policy holds, 1 when a check finds something, 2 when it can't be read or was misused.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { run(cli.parse<Args>(std.os.args())?)? } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("tholin: can't read or write $path"); 2 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("tholin: the policy isn't UTF-8 text"); 2 },
+        u => { let _ = cli.report(u); 2 },
+    }
+}
+
+pub fn run(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let source = std.sys.Fs.read_text(a.file)?
+    let p = match try checked(source) {
+        .Ok(p) => p,
+        .Err(b) => { std.sys.Stdio.eprintln("${a.file}:${b.line}: ${b.why}"); return 1 },
+    }
+    if a.verb == "check" {
+        std.sys.Stdio.write_out("ok: ${p.rules.len()} rules, ${p.promises.len()} promises, ${p.stories.len()} examples\n")?
+        return 0
+    }
+    if a.verb == "challenge" { return report(p)? }
+    if a.verb == "build" { return build(a, p)? }
+    std.sys.Stdio.eprintln("tholin: unknown command ${a.verb}. Use check, challenge or build")
+    2
+}
+
+pub fn checked(source: str) -> Policy fails { Bad } {
+    let p = parse(source)?
+    check(p)?
+    p
+}
+
+priv fn report(p: Policy) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let trials = challenge(p)
+    let promises: u64 = 0
+    let examples: u64 = 0
+    let missed: u64 = 0
+    for t in trials {
+        match t.caught {
+            .Promise => promises += 1,
+            .Example => { examples += 1; std.sys.Stdio.write_out("only an example notices: ${t.rule} does ${t.instead}\n")? },
+            .Nobody => { missed += 1; std.sys.Stdio.write_out("nobody notices: ${t.rule} does ${t.instead}\n")? },
+        }
+    }
+    std.sys.Stdio.write_out("${trials.len()} changed rules: $promises caught by a promise, $examples only by an example, $missed by nobody\n")?
+    if missed > 0 { 1 } else { 0 }
+}
+
+priv fn build(a: Args, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let stem = std.text.strip_suffix(a.file, ".tholin") ?? ""
+    let parts = stem.split("/")
+    let space = parts[parts.len() - 1].clone()
+    if !is_name(space) { std.sys.Stdio.eprintln("tholin: expected a file such as delivery.tholin"); return 2 }
+    let status = write("$stem.blood", emit(p, space), a.verify)?
+    if emit_model(p, space) is .Some(model) {
+        let second = write("${stem}_model.blood", model, a.verify)?
+        if second > status { status = second }
+    }
+    status
+}
+
+priv fn write(path: str, text: str, verify: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if verify {
+        if std.sys.Fs.exists(path)? && std.sys.Fs.read_text(path)? == text { return 0 }
+        std.sys.Stdio.eprintln("$path is out of date. Run tholin build")
+        return 1
+    }
+    std.sys.write_text(path, text)?
+    std.sys.Stdio.write_out("wrote $path\n")?
+    0
+}

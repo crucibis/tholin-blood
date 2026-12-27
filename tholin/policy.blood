@@ -1,0 +1,457 @@
+/// Reads a `.tholin` policy. Every sentence must match exactly one declared phrase; nothing is guessed.
+namespace tholin
+
+/// Why a policy was refused, and on which line.
+@derive(Show)
+pub struct Bad { pub line: u64, pub why: str }
+
+/// What an effect is performed with besides the key.
+@derive(Copy, Eq)
+pub enum Arg { None, Key, Current, Saved }
+
+/// The three answers `optional` can give, compared with `value`.
+@derive(Copy, Eq)
+pub enum Case { Missing, Same, Changed }
+
+pub struct Event { pub path: str, pub keyed: bool, pub phrase: str }
+pub struct Effect { pub path: str, pub arity: u64, pub phrase: str, pub done: str }
+pub struct Setup { pub order: Vec<u64>, pub phrase: str }
+@derive(Copy, Eq)
+pub struct Action { pub effect: u64, pub arg: Arg }
+pub struct Rule { pub name: str, pub line: u64, pub event: u64, pub when: Option<Case>, pub act: Action }
+
+/// One thing a promise says about an answer.
+@derive(Copy, Eq)
+pub enum Claim {
+    Holds { fact: Case }
+    Value { is: Arg }
+    Did { effect: u64, arg: Arg }
+}
+
+/// A promise starts from an outcome ("whenever ...") or from an event ("when ...").
+pub struct Promise {
+    pub title: str
+    pub line: u64
+    pub outcome: Option<u64>
+    pub event: Option<u64>
+    pub guard: Option<Case>
+    pub one_of: bool
+    pub claims: Vec<Claim>
+}
+
+pub struct Story { pub title: str, pub line: u64, pub order: Vec<u64>, pub events: Vec<u64>, pub effect: u64, pub value: Option<u64> }
+
+pub struct Policy {
+    pub key: str
+    pub slot: str
+    pub current: str
+    pub saved: str
+    pub events: Vec<Event>
+    pub effects: Vec<Effect>
+    pub store: Option<u64>
+    pub advance: Option<u64>
+    pub setups: Vec<Setup>
+    pub rules: Vec<Rule>
+    pub promises: Vec<Promise>
+    pub stories: Vec<Story>
+}
+
+@derive(Copy, Eq)
+priv enum Role { When, Again, If, Then, Whenever, Claim, Outcome }
+
+@derive(Copy, Eq)
+priv enum Meaning {
+    Event { index: u64 }
+    Fact { fact: Case }
+    Act { act: Action }
+    Outcome { effect: u64 }
+    Says { claim: Claim }
+}
+
+priv struct Term { role: Role, text: str, means: Meaning }
+priv struct Line { n: u64, text: str }
+priv struct Head { word: str, rest: str }
+priv struct Block { kind: str, title: str, line: u64, clauses: Vec<Line> }
+priv struct CasePhrase { fact: Case, phrase: str }
+
+priv fn head(s: str) -> Head {
+    match try std.text.split_once(s, " ") {
+        .Ok(p) => Head { word: p.before.clone(), rest: p.after.trim() },
+        .Err(_) => Head { word: s.clone(), rest: "" },
+    }
+}
+
+/// A sentence with its case, spacing, curly apostrophes and final stop removed.
+priv fn plain(s: str) -> str {
+    let words: Vec<str> = []
+    for w in std.text.replace(s, "’", "'").split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+    let text = std.text.lower(std.text.join(words, " "))
+    std.text.strip_suffix(text, ".") ?? text
+}
+
+priv fn quoted(l: Line, text: str) -> str fails { Bad } {
+    let open = std.text.strip_prefix(text, "\"") catch { NotFound { .. } => fail Bad { line: l.n, why: "expected a quoted phrase" } }
+    let inner = std.text.strip_suffix(open, "\"") catch { NotFound { .. } => fail Bad { line: l.n, why: "expected a closing quote" } }
+    if inner.trim().is_empty() || inner.contains("\"") { fail Bad { line: l.n, why: "expected one quoted phrase" } }
+    inner
+}
+
+pub fn is_name(s: str) -> bool {
+    if s.is_empty() || !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_alnum(s.byte(i)) && s.byte(i) != '_' { return false } }
+    true
+}
+
+priv struct Call { path: str, args: Vec<str> }
+
+/// `Delivery.send(note, cut)`
+priv fn call(l: Line, s: str) -> Call fails { Bad } {
+    let wrong = Bad { line: l.n, why: "expected Concept.action(names)" }
+    let p = std.text.split_once(s, "(") catch { NotFound { .. } => fail wrong }
+    let inside = std.text.strip_suffix(p.after, ")") catch { NotFound { .. } => fail wrong }
+    let parts = p.before.split(".")
+    if parts.len() != 2 || !is_name(parts[0]) || !is_name(parts[1]) { fail wrong }
+    let args: Vec<str> = []
+    if !inside.trim().is_empty() {
+        for a in inside.split(",") {
+            if !is_name(a.trim()) { fail wrong }
+            args.push(a.trim())
+        }
+    }
+    Call { path: p.before.clone(), args }
+}
+
+priv fn a_(noun: str) -> str {
+    let first = std.text.ascii_lower(noun.byte(0))
+    if first == 'a' || first == 'e' || first == 'i' || first == 'o' || first == 'u' { "an $noun" } else { "a $noun" }
+}
+
+priv fn fill(phrase: str, slot: str, with_: str) -> str { std.text.replace(phrase, "{$slot}", with_) }
+
+/// Each named slot must appear once, and no other braces may.
+priv fn slots(l: Line, phrase: str, names: Vec<str>) fails { Bad } {
+    let rest = phrase.clone()
+    for n in names {
+        if rest.split("{$n}").len() != 2 { fail Bad { line: l.n, why: "expected one {$n} in \"$phrase\"" } }
+        rest = fill(rest, n, "")
+    }
+    if rest.contains("{") || rest.contains("}") || rest.contains("#") {
+        fail Bad { line: l.n, why: "unexpected name or symbol in \"$phrase\"" }
+    }
+}
+
+priv fn add(mut terms: Vec<Term>, l: Line, role: Role, phrase: str, means: Meaning) fails { Bad } {
+    let text = plain(phrase)
+    for t in terms {
+        if t.role == role && t.text == text { fail Bad { line: l.n, why: "\"$text\" would have two meanings" } }
+    }
+    terms.push(Term { role, text, means })
+}
+
+priv fn find(terms: Vec<Term>, role: Role, text: str) -> Option<Meaning> {
+    for t in terms { if t.role == role && t.text == text { return .Some(t.means) } }
+    .None
+}
+
+priv fn shared_words(a: str, b: str) -> u64 {
+    let n: u64 = 0
+    let others = b.split(" ")
+    for w in a.split(" ") { if others.contains(w) { n += 1 } }
+    n
+}
+
+priv fn read(terms: Vec<Term>, role: Role, l: Line, text: str) -> Meaning fails { Bad } {
+    let want = plain(text)
+    if find(terms, role, want) is .Some(m) { return m }
+    let best: u64 = 0
+    let near = ""
+    for t in terms {
+        let score = shared_words(t.text, want)
+        if t.role == role && score > best { best = score; near = t.text.clone() }
+    }
+    fail Bad { line: l.n, why: if near.is_empty() { "unknown phrase \"$want\"" } else { "unknown phrase \"$want\". Closest is \"$near\"" } }
+}
+
+/// Splits `when ...` into its sentence, or refuses a clause in the wrong place.
+priv fn after(l: Line, word: str) -> str fails { Bad } {
+    let h = head(l.text)
+    if std.text.lower(h.word) != word { fail Bad { line: l.n, why: "expected \"$word ...\"" } }
+    h.rest.clone()
+}
+
+priv fn numbers(l: Line, s: str) -> Vec<u64> fails { Bad } {
+    let out: Vec<u64> = []
+    for part in s.split(",") {
+        out.push(std.num.parse_u64(part.trim()) catch { _ => fail Bad { line: l.n, why: "expected numbers such as 1, 2, 3" } })
+    }
+    out
+}
+
+priv fn once(l: Line, slot: Option<u64>, i: u64, what: str) -> Option<u64> fails { Bad } {
+    if slot is .Some(_) { fail Bad { line: l.n, why: "$what is declared twice" } }
+    .Some(i)
+}
+
+pub fn parse(source: str) -> Policy fails { Bad } {
+    let lines: Vec<Line> = []
+    let n: u64 = 0
+    for raw in std.text.replace(source, "\r\n", "\n").split("\n") {
+        n += 1
+        let text = raw.trim()
+        if !text.is_empty() && !text.starts_with("//") { lines.push(Line { n, text }) }
+    }
+    if lines.is_empty() || lines[0].text != "words" { fail Bad { line: 1, why: "a policy starts with \"words\"" } }
+    let start: u64 = 1
+    while start < lines.len() && !is_block(lines[start].text) { start += 1 }
+
+    let p = Policy { key: "", slot: "", current: "", saved: "", events: [], effects: [], store: .None, advance: .None, setups: [], rules: [], promises: [], stories: [] }
+    let current = ""
+    let saved = ""
+    let cases: Vec<CasePhrase> = []
+    let i: u64 = 1
+    while i < start {
+        let l = lines[i]
+        let h = head(l.text)
+        i += 1
+        if h.word == "store" || h.word == "advance" {
+            let at = effect_named(p, l, h.rest)?
+            if p.effects[at].arity != (if h.word == "store" { 2 } else { 0 }) { fail Bad { line: l.n, why: "${h.word} needs an effect with a different number of names" } }
+            if h.word == "store" { p.store = once(l, p.store, at, "store")? } else { p.advance = once(l, p.advance, at, "advance")? }
+            continue
+        }
+        if i >= start { fail Bad { line: l.n, why: "expected a phrase on the next line" } }
+        let pl = lines[i]
+        let phrase = quoted(pl, pl.text)?
+        i += 1
+        if h.word == "event" {
+            let c = call(l, h.rest)?
+            if c.args.len() > 1 { fail Bad { line: l.n, why: "an event takes at most one name" } }
+            slots(pl, phrase, c.args)?
+            if c.args.len() == 1 { key_is(mut p, l, c.args[0])? }
+            for e in p.events { if e.path == c.path { fail Bad { line: l.n, why: "${c.path} is declared twice" } } }
+            p.events.push(Event { path: c.path.clone(), keyed: c.args.len() == 1, phrase })
+        } else if h.word == "value" {
+            if !p.current.is_empty() { fail Bad { line: l.n, why: "a policy has one value" } }
+            let parts = h.rest.split(".")
+            if parts.len() != 2 || !is_name(parts[0]) || !is_name(parts[1]) { fail Bad { line: l.n, why: "expected Concept.value" } }
+            slots(pl, phrase, [])?
+            p.current = h.rest.clone()
+            current = phrase
+        } else if h.word == "optional" {
+            let c = call(l, h.rest)?
+            if c.args.len() != 1 || !p.saved.is_empty() { fail Bad { line: l.n, why: "a policy has one optional, with one name" } }
+            key_is(mut p, l, c.args[0])?
+            slots(pl, phrase, c.args)?
+            p.saved = c.path.clone()
+            saved = phrase
+        } else if h.word == "effect" {
+            let c = call(l, h.rest)?
+            if c.args.len() > 2 { fail Bad { line: l.n, why: "an effect takes at most two names" } }
+            slots(pl, phrase, c.args)?
+            if c.args.len() > 0 { key_is(mut p, l, c.args[0])? }
+            if c.args.len() == 2 {
+                if p.slot.is_empty() { p.slot = c.args[1].clone() }
+                if p.slot != c.args[1] || p.slot == p.key { fail Bad { line: l.n, why: "every effect must call its second name ${p.slot}" } }
+            }
+            if i >= start || !lines[i].text.starts_with("done ") { fail Bad { line: pl.n, why: "expected done \"...\" after this effect" } }
+            let done = quoted(lines[i], head(lines[i].text).rest)?
+            slots(lines[i], done, c.args)?
+            i += 1
+            for e in p.effects { if e.path == c.path { fail Bad { line: l.n, why: "${c.path} is declared twice" } } }
+            p.effects.push(Effect { path: c.path.clone(), arity: c.args.len(), phrase, done })
+        } else if h.word == "case" {
+            let subject = "${p.saved}(${p.key})"
+            let fact: Case = if h.rest == "$subject is none" { .Missing } else if h.rest == "$subject == ${p.current}" { .Same } else if h.rest == "$subject != ${p.current}" { .Changed } else {
+                fail Bad { line: l.n, why: "a case compares $subject with none or ${p.current}" }
+            }
+            slots(pl, phrase, [p.key.clone()])?
+            for c in cases { if c.fact == fact { fail Bad { line: l.n, why: "this case is declared twice" } } }
+            cases.push(CasePhrase { fact, phrase })
+        } else if h.word == "setup" {
+            slots(pl, phrase, [])?
+            for s in p.setups { if s.phrase == plain(phrase) { fail Bad { line: pl.n, why: "this setup is declared twice" } } }
+            p.setups.push(Setup { order: numbers(l, h.rest)?, phrase: plain(phrase) })
+        } else {
+            fail Bad { line: l.n, why: "unknown declaration \"${h.word}\"" }
+        }
+    }
+    if p.key.is_empty() || p.slot.is_empty() || p.current.is_empty() || p.saved.is_empty() {
+        fail Bad { line: 1, why: "a policy needs a value, an optional and an effect with two names" }
+    }
+    let terms = vocabulary(p, lines[0], current, saved, cases)?
+    for b in blocks(lines, start)? {
+        if b.kind == "rule" { p.rules.push(rule(p, terms, b)?) }
+        else if b.kind == "promise" { p.promises.push(promise(p, terms, b)?) }
+        else { p.stories.push(story(p, terms, b)?) }
+    }
+    p
+}
+
+priv fn key_is(mut p: Policy, l: Line, name: str) fails { Bad } {
+    if p.key.is_empty() { p.key = name.clone() }
+    if p.key != name { fail Bad { line: l.n, why: "the first name must be ${p.key} everywhere" } }
+}
+
+priv fn effect_named(p: Policy, l: Line, path: str) -> u64 fails { Bad } {
+    for i in 0..p.effects.len() { if p.effects[i].path == path { return i } }
+    fail Bad { line: l.n, why: "unknown effect $path" }
+}
+
+priv fn vocabulary(p: Policy, l: Line, current: str, saved: str, cases: Vec<CasePhrase>) -> Vec<Term> fails { Bad } {
+    let terms: Vec<Term> = []
+    let a_key = a_(p.key)
+    let the_key = "the ${p.key}"
+    let a_slot = a_(p.slot)
+    let saved_of = fill(saved, p.key, the_key)
+    for c in cases {
+        let text = fill(c.phrase, p.key, the_key)
+        add(mut terms, l, .If, text, .Fact { fact: c.fact })?
+        add(mut terms, l, .Claim, text, .Says { claim: .Holds { fact: c.fact } })?
+    }
+    add(mut terms, l, .Claim, "the ${p.slot} is $current", .Says { claim: .Value { is: .Current } })?
+    add(mut terms, l, .Claim, "the ${p.slot} is $saved_of", .Says { claim: .Value { is: .Saved } })?
+    for i in 0..p.events.len() {
+        add(mut terms, l, .When, fill(p.events[i].phrase, p.key, a_key), .Event { index: i })?
+        add(mut terms, l, .Again, fill(p.events[i].phrase, p.key, the_key), .Event { index: i })?
+    }
+    for i in 0..p.effects.len() {
+        let e = p.effects[i]
+        let todo = fill(e.phrase, p.key, the_key)
+        let done = fill(e.done, p.key, the_key)
+        add(mut terms, l, .Whenever, fill(fill(e.done, p.key, a_key), p.slot, a_slot), .Outcome { effect: i })?
+        add(mut terms, l, .Outcome, fill(done, p.slot, "${p.slot} #"), .Outcome { effect: i })?
+        if e.arity == 2 {
+            add(mut terms, l, .Then, fill(todo, p.slot, current), .Act { act: Action { effect: i, arg: .Current } })?
+            add(mut terms, l, .Then, fill(todo, p.slot, saved_of), .Act { act: Action { effect: i, arg: .Saved } })?
+            add(mut terms, l, .Claim, fill(done, p.slot, a_slot), .Says { claim: .Did { effect: i, arg: .None } })?
+            add(mut terms, l, .Claim, fill(done, p.slot, current), .Says { claim: .Did { effect: i, arg: .Current } })?
+            add(mut terms, l, .Claim, fill(done, p.slot, saved_of), .Says { claim: .Did { effect: i, arg: .Saved } })?
+        } else {
+            add(mut terms, l, .Then, todo, .Act { act: Action { effect: i, arg: if e.arity == 1 { Arg.Key } else { Arg.None } } })?
+            add(mut terms, l, .Claim, done, .Says { claim: .Did { effect: i, arg: .None } })?
+        }
+    }
+    terms
+}
+
+priv fn is_block(text: str) -> bool {
+    let w = std.text.lower(head(text).word)
+    w == "rule" || w == "promise" || w == "example"
+}
+
+priv fn blocks(lines: Vec<Line>, start: u64) -> Vec<Block> fails { Bad } {
+    let out: Vec<Block> = []
+    for i in start..lines.len() {
+        let l = lines[i]
+        if is_block(l.text) {
+            let h = head(l.text)
+            let kind = std.text.lower(h.word)
+            let title = if kind == "rule" { h.rest.clone() } else { quoted(l, h.rest)? }
+            if kind == "rule" && !is_name(title) { fail Bad { line: l.n, why: "expected a rule name" } }
+            for b in out { if b.kind == kind && b.title == title { fail Bad { line: l.n, why: "$kind $title is declared twice" } } }
+            out.push(Block { kind, title, line: l.n, clauses: [] })
+        } else {
+            let last = out.len() - 1
+            out[last].clauses.push(Line { n: l.n, text: l.text.clone() })
+        }
+    }
+    out
+}
+
+priv fn as_event(m: Meaning, l: Line) -> u64 fails { Bad } {
+    if m is .Event { index } { index } else { fail Bad { line: l.n, why: "expected an event" } }
+}
+
+priv fn as_case(m: Meaning, l: Line) -> Case fails { Bad } {
+    if m is .Fact { fact } { fact } else { fail Bad { line: l.n, why: "expected a case" } }
+}
+
+priv fn as_claim(m: Meaning, l: Line) -> Claim fails { Bad } {
+    if m is .Says { claim } { claim } else { fail Bad { line: l.n, why: "expected a claim" } }
+}
+
+priv fn as_outcome(m: Meaning, l: Line) -> u64 fails { Bad } {
+    if m is .Outcome { effect } { effect } else { fail Bad { line: l.n, why: "expected an outcome" } }
+}
+
+priv fn rule(p: Policy, terms: Vec<Term>, b: Block) -> Rule fails { Bad } {
+    let c = b.clauses
+    if c.len() != 2 && c.len() != 3 { fail Bad { line: b.line, why: "a rule is when, an optional if, then" } }
+    let event = as_event(read(terms, .When, c[0], after(c[0], "when")?)?, c[0])?
+    let when: Option<Case> = .None
+    if c.len() == 3 { when = .Some(as_case(read(terms, .If, c[1], after(c[1], "if")?)?, c[1])?) }
+    let last = c[c.len() - 1]
+    let act = match read(terms, .Then, last, after(last, "then")?)? {
+        .Act { act } => act,
+        _ => fail Bad { line: last.n, why: "expected an effect" },
+    }
+    if !p.events[event].keyed && (when is .Some(_) || act.arg != Arg.None) { fail Bad { line: last.n, why: "this event names no ${p.key}" } }
+    if act.arg == Arg.Saved && !(when is .Some(.Same) || when is .Some(.Changed)) {
+        fail Bad { line: last.n, why: "${p.saved} may be missing here, so the rule needs an if" }
+    }
+    Rule { name: b.title.clone(), line: b.line, event, when, act }
+}
+
+priv fn promise(p: Policy, terms: Vec<Term>, b: Block) -> Promise fails { Bad } {
+    let c = b.clauses
+    if c.len() < 2 { fail Bad { line: b.line, why: "a promise needs a start and a then" } }
+    let out = Promise { title: b.title.clone(), line: b.line, outcome: .None, event: .None, guard: .None, one_of: false, claims: [] }
+    let i: u64 = 1
+    if std.text.lower(head(c[0].text).word) == "whenever" {
+        out.outcome = .Some(as_outcome(read(terms, .Whenever, c[0], after(c[0], "whenever")?)?, c[0])?)
+    } else {
+        out.event = .Some(as_event(read(terms, .When, c[0], after(c[0], "when")?)?, c[0])?)
+        if std.text.lower(head(c[1].text).word) == "if" {
+            out.guard = .Some(as_case(read(terms, .If, c[1], after(c[1], "if")?)?, c[1])?)
+            i = 2
+        }
+    }
+    if i >= c.len() { fail Bad { line: b.line, why: "a promise needs a then" } }
+    if plain(c[i].text) == "then exactly one of" {
+        out.one_of = true
+        for k in i + 1..c.len() { out.claims.push(as_claim(read(terms, .Claim, c[k], c[k].text)?, c[k])?) }
+        if out.claims.len() < 2 { fail Bad { line: c[i].n, why: "expected at least two choices" } }
+    } else {
+        for k in i..c.len() {
+            out.claims.push(as_claim(read(terms, .Claim, c[k], after(c[k], if k == i { "then" } else { "and" })?)?, c[k])?)
+        }
+    }
+    let has_value = if out.outcome is .Some(e) { p.effects[e].arity == 2 } else { false }
+    let keyed = match (out.outcome, out.event) {
+        (.Some(e), _) => p.effects[e].arity > 0,
+        (_, .Some(e)) => p.events[e].keyed,
+        _ => false,
+    }
+    for claim in out.claims {
+        if claim is .Holds { .. } && !keyed { fail Bad { line: b.line, why: "this promise never introduces a ${p.key}" } }
+        if claim is .Value { .. } && !has_value { fail Bad { line: b.line, why: "this promise never introduces a ${p.slot}" } }
+    }
+    out
+}
+
+priv fn story(p: Policy, terms: Vec<Term>, b: Block) -> Story fails { Bad } {
+    if p.setups.is_empty() || p.store is .None || p.advance is .None { fail Bad { line: b.line, why: "examples need store, advance and setup" } }
+    let c = b.clauses
+    if c.len() < 3 { fail Bad { line: b.line, why: "an example is given, when, then" } }
+    let given = plain(after(c[0], "given")?)
+    let order: Option<Vec<u64>> = .None
+    for s in p.setups { if s.phrase == given { order = .Some(s.order.clone()) } }
+    let events: Vec<u64> = []
+    let named = false
+    for k in 1..c.len() - 1 {
+        let text = after(c[k], if k == 1 { "when" } else { "and" })?
+        let at = as_event(read(terms, if named { Role.Again } else { Role.When }, c[k], text)?, c[k])?
+        if p.events[at].keyed { named = true }
+        events.push(at)
+    }
+    let last = c[c.len() - 1]
+    let value: Option<u64> = .None
+    let words: Vec<str> = []
+    for w in plain(after(last, "then")?).split(" ") {
+        let x: Option<u64> = try std.num.parse_u64(w)
+        if x is .Some(_) { value = x; words.push("#") } else { words.push(w.clone()) }
+    }
+    let effect = as_outcome(read(terms, .Outcome, last, std.text.join(words, " "))?, last)?
+    let .Some(found) = order else { fail Bad { line: c[0].n, why: "unknown setup \"$given\"" } }
+    Story { title: b.title.clone(), line: b.line, order: found, events, effect, value }
+}

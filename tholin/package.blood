@@ -1,0 +1,5 @@
+Package {
+    name: "tholin"
+    entry: "tholin.main"
+    caps: [.Env, .Fs, .Stdio]
+}

@@ -1,0 +1,7 @@
+forge a permit|privacy_violation|pub fn bad() needs { delivery.Acts } { delivery.Acts.delivery_send(delivery.DeliverySend { note: delivery.Note { id: 1 }, cut: delivery.Cut { id: 1 } }) }
+forge an empty permit|privacy_violation|pub fn bad() needs { delivery.Acts } { delivery.Acts.cuts_advance(delivery.CutsAdvance {}) }
+drop a permit|linear_not_consumed|pub fn bad(move p: delivery.DeliverySend) { }
+use a permit twice|use_after_move|pub fn bad(move p: delivery.DeliverySend) needs { delivery.Acts } { delivery.Acts.delivery_send(move p); delivery.Acts.delivery_send(move p) }
+redirect a permit|type_mismatch|pub fn bad(move p: delivery.DeliveryPause) needs { delivery.Acts } { delivery.Acts.delivery_send(move p) }
+skip the rules|unbound_name|pub fn bad(d: delivery.Done) needs { delivery.Acts } { delivery.perform(d) }
+hide the policy from a signature|service_wiring|pub fn bad(n: delivery.Note) { delivery.request_send(n) }

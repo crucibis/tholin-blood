@@ -1,0 +1,114 @@
+// A request can refer to a note. A mark may or may not exist for that note.
+words
+  event Request.mark(note)
+    "someone marks the live cut in {note}"
+  event Request.replace()
+    "someone replaces the cut"
+  event Request.send(note)
+    "someone sends {note}"
+
+  value Cuts.live
+    "the live cut"
+  optional Marks.of(note)
+    "{note}'s marked cut"
+
+  effect Marks.set(note, cut)
+    "mark {cut} in {note}"
+    done "{cut} is marked in {note}"
+  effect Cuts.advance()
+    "move to the next cut"
+    done "the cut is replaced"
+  effect Delivery.send(note, cut)
+    "deliver {note} with {cut}"
+    done "{note} is delivered with {cut}"
+  effect Delivery.pause(note, cut)
+    "pause {note} on {cut}"
+    done "{note} is paused on {cut}"
+  effect Delivery.refuse(note)
+    "refuse {note}"
+    done "{note} is refused"
+
+  case Marks.of(note) is none
+    "{note} has no marked cut"
+  case Marks.of(note) == Cuts.live
+    "{note}'s marked cut is live"
+  case Marks.of(note) != Cuts.live
+    "{note}'s marked cut is no longer live"
+
+  // Model the host's two state updates for concrete stories.
+  store Marks.set
+  advance Cuts.advance
+  setup 1, 2, 3
+    "cuts 1, 2 and 3 arrive in order"
+  setup 2, 1
+    "cut 2 is replaced by cut 1"
+
+rule MarkLive
+  when someone marks the live cut in a note
+  then mark the live cut in the note
+
+rule ReplaceCut
+  when someone replaces the cut
+  then move to the next cut
+
+rule SendFresh
+  when someone sends a note
+  if the note's marked cut is live
+  then deliver the note with the note's marked cut
+
+rule PauseStale
+  when someone sends a note
+  if the note's marked cut is no longer live
+  then pause the note on the note's marked cut
+
+rule NothingMarked
+  when someone sends a note
+  if the note has no marked cut
+  then refuse the note
+
+promise "Only the live cut is delivered"
+  whenever a note is delivered with a cut
+  then the cut is the live cut
+
+promise "Every request gets one answer"
+  when someone sends a note
+  then exactly one of
+    the note is delivered with a cut
+    the note is paused on a cut
+    the note is refused
+
+promise "Only the marked cut is delivered"
+  whenever a note is delivered with a cut
+  then the cut is the note's marked cut
+
+promise "A live mark is delivered"
+  when someone sends a note
+  if the note's marked cut is live
+  then the note is delivered with a cut
+
+promise "Pause only when the cut changed"
+  whenever a note is paused on a cut
+  then the cut is the note's marked cut
+  and the note's marked cut is no longer live
+
+promise "Refuse only an unmarked note"
+  whenever a note is refused
+  then the note has no marked cut
+
+example "The project rolls back"
+  given cut 2 is replaced by cut 1
+  when someone marks the live cut in a note
+  and someone replaces the cut
+  and someone sends the note
+  then the note is paused on cut 2
+
+example "The marked cut is still live"
+  given cuts 1, 2 and 3 arrive in order
+  when someone marks the live cut in a note
+  and someone sends the note
+  then the note is delivered with cut 1
+
+example "Nothing is marked"
+  given cuts 1, 2 and 3 arrive in order
+  when someone sends a note
+  then the note is refused

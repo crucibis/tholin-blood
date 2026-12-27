@@ -1,0 +1,5 @@
+Package {
+    name: "policy"
+    caps: []
+    deps: [Dep { name: "verify", source: .Blood, caps: [] }]
+}

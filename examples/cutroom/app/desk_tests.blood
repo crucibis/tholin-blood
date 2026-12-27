@@ -1,0 +1,103 @@
+/// Plays every reachable path of the generated model against the real desk, then plants bugs the
+/// permits can't prevent to show that the same check catches them.
+namespace cutroom.tests
+
+@derive(Copy, Eq)
+priv enum Bug { None, Swallow, SendsLive, ForgetsMark, AlwaysFresh }
+
+/// Spends every permit but does the wrong thing: delivers nothing, or sends the replacement.
+priv layer BadActs(cell: std.sync.Shared<std.sync.Mutex<cutroom.Desk>>, sends_live: bool): delivery.Acts {
+    fn marks_set(move permit: delivery.MarksSet) {
+        let done = permit.spend()
+        cell.with_mutex() { mut d =>
+            if done is .MarksSet { cut, .. } { d.mark = .Some(cut) }
+            d.log.push(done)
+        }
+    }
+    fn cuts_advance(move permit: delivery.CutsAdvance) {
+        permit.spend()
+        cell.with_mutex() { mut d => d.at += 1; d.log.push(.CutsAdvance) }
+    }
+    fn delivery_send(move permit: delivery.DeliverySend) {
+        let done = permit.spend()
+        if sends_live { cell.with_mutex() { mut d => d.log.push(done) } }
+    }
+    /// With `sends_live`, sends the replacement instead of pausing.
+    fn delivery_pause(move permit: delivery.DeliveryPause) {
+        let done = permit.spend()
+        cell.with_mutex() { mut d =>
+            if sends_live { d.log.push(.DeliverySend { note: delivery.model.ONLY, cut: delivery.Cut { id: d.cuts[d.at] } }) }
+            else { d.log.push(done) }
+        }
+    }
+    fn delivery_refuse(move permit: delivery.DeliveryRefuse) {
+        let done = permit.spend()
+        cell.with_mutex() { mut d => d.log.push(done) }
+    }
+}
+
+/// Answers from the wrong place: never a mark, or always the live cut.
+priv layer WrongFacts(cell: std.sync.Shared<std.sync.Mutex<cutroom.Desk>>, forgets: bool): delivery.Facts {
+    fn cuts_live() -> delivery.Cut { cell.with_mutex() { mut d => delivery.Cut { id: d.cuts[d.at] } } }
+    fn marks_of(_note: delivery.Note) -> Option<delivery.Cut> {
+        if forgets { .None } else { cell.with_mutex() { mut d => .Some(delivery.Cut { id: d.cuts[d.at] }) } }
+    }
+}
+
+priv struct Bench { desk: cutroom.Desk, order: Vec<u64>, bug: Bug, last: Option<delivery.Done> }
+
+impl verify.Sut<delivery.model.State, delivery.model.Event> for Bench {
+    fn reset(mut sut: Self) {
+        sut.desk = cutroom.Desk { cuts: sut.order.clone() }
+        sut.last = .None
+    }
+    fn apply(mut sut: Self, e: delivery.model.Event) fails { verify.Refused } {
+        let note = delivery.model.ONLY
+        let before = sut.desk.log.len()
+        match e {
+            .RequestMark => sut.desk.mark_live(note),
+            .RequestReplace => { if !sut.desk.replace_cut() { fail verify.Refused {} } },
+            .RequestSend => match sut.bug {
+                .None => sut.desk.send(note),
+                .Swallow => sut.desk.lend() { c => provide { cutroom.Desk.Facts(c), BadActs(c, false) } { delivery.request_send(note) } },
+                .SendsLive => sut.desk.lend() { c => provide { cutroom.Desk.Facts(c), BadActs(c, true) } { delivery.request_send(note) } },
+                .ForgetsMark => sut.desk.lend() { c => provide { WrongFacts(c, true), cutroom.Desk.Acts(c) } { delivery.request_send(note) } },
+                .AlwaysFresh => sut.desk.lend() { c => provide { WrongFacts(c, false), cutroom.Desk.Acts(c) } { delivery.request_send(note) } },
+            },
+        }
+        sut.last = if sut.desk.log.len() == before + 1 { .Some(sut.desk.log[before]) } else { .None }
+    }
+    fn observe(sut: Self) -> delivery.model.State {
+        delivery.model.State { at: sut.desk.at, saved: sut.desk.mark, last: sut.last }
+    }
+}
+
+priv fn conforms(order: Vec<u64>, bug: Bug) -> verify.Proof<delivery.model.Event> {
+    let sp = verify.spec<delivery.model.Model, delivery.model.State, delivery.model.Event>(delivery.model.Model { order: order.clone() })
+    let space = sp.try_explore(.{ name: "delivery" }).space
+    let bench = Bench { desk: cutroom.Desk { cuts: [] }, order: order.clone(), bug, last: .None }
+    sp.try_conform(space, mut bench, .{ name: "delivery" })
+}
+
+test "the desk follows the policy on every reachable path" {
+    for order in delivery.model.orders() { conforms(order, .None).assert_proved() }
+}
+
+test "the check notices an app that misuses its permits or its facts" {
+    let order: Vec<u64> = [2, 1]
+    verify.assert_all_break([
+        verify.breaks("spends the permit and delivers nothing", conforms(order, .Swallow), .{}),
+        verify.breaks("sends the replacement", conforms(order, .SendsLive), .{}),
+        verify.breaks("forgets the mark", conforms(order, .ForgetsMark), .{}),
+        verify.breaks("says the live cut is marked", conforms(order, .AlwaysFresh), .{}),
+    ])
+}
+
+test "a rollback pauses on the marked cut" {
+    let desk = cutroom.Desk { cuts: [2, 1] }
+    let note = delivery.Note { id: 1 }
+    desk.mark_live(note)
+    assert desk.replace_cut()
+    desk.send(note)
+    assert desk.log[2] == delivery.Done.DeliveryPause { note, cut: delivery.Cut { id: 2 } }
+}

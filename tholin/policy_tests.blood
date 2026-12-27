@@ -1,0 +1,73 @@
+namespace tholin.tests
+
+const WORDS: str = """
+words
+  event Door.knock(guest)
+    "someone lets {guest} in"
+  value Week.now
+    "this week"
+  optional Invites.of(guest)
+    "{guest}'s week"
+  effect Door.open(guest, week)
+    "admit {guest} for {week}"
+    done "{guest} is admitted for {week}"
+  effect Door.refuse(guest)
+    "refuse {guest}"
+    done "{guest} is refused"
+  case Invites.of(guest) is none
+    "{guest} has no week"
+  case Invites.of(guest) == Week.now
+    "{guest}'s week is this one"
+  case Invites.of(guest) != Week.now
+    "{guest}'s week is another one"
+"""
+
+const OPEN: str = "rule Open\n when someone lets a guest in\n if the guest's week is this one\n then admit the guest for the guest's week\n"
+const NONE: str = "rule None\n when someone lets a guest in\n if the guest has no week\n then refuse the guest\n"
+const OTHER: str = "rule Other\n when someone lets a guest in\n if the guest's week is another one\n then refuse the guest\n"
+const PROMISE: str = "promise \"Only this week\"\n whenever a guest is admitted for a week\n then the week is this week\n"
+
+/// Why the policy is refused, or nothing.
+priv fn why(parts: Vec<str>) -> str {
+    let source = WORDS.trim()
+    source.push("\n")
+    for p in parts { source.push(p) }
+    match try tholin.checked(source) { .Ok(_) => "", .Err(b) => b.why.clone() }
+}
+
+test "a complete policy passes" { assert why([OPEN, NONE, OTHER, PROMISE]) == "" }
+
+test "a missing case is refused" {
+    assert why([OPEN, NONE, PROMISE]) == "no rule answers Door.knock when Invites.of != Week.now"
+}
+
+test "two rules for one case are refused" {
+    let always = "rule Always\n when someone lets a guest in\n then refuse the guest\n"
+    assert why([OPEN, NONE, OTHER, always]).starts_with("rules None and Always both answer")
+}
+
+test "a broken promise is refused" {
+    let wrong = "rule Other\n when someone lets a guest in\n if the guest's week is another one\n then admit the guest for the guest's week\n"
+    assert why([OPEN, NONE, wrong, PROMISE]).starts_with("promise \"Only this week\" breaks when Invites.of != Week.now")
+}
+
+test "an unknown sentence is refused with the closest phrase" {
+    let vague = "rule Other\n when someone lets a guest in\n if the guest's week is another week\n then refuse the guest\n"
+    let got = why([OPEN, NONE, vague])
+    assert got.starts_with("unknown phrase") && got.contains("the guest's week is another one")
+}
+
+test "a value that may be missing is refused" {
+    let unguarded = "rule Any\n when someone lets a guest in\n then admit the guest for the guest's week\n"
+    assert why([unguarded]).contains("may be missing")
+}
+
+test "the challenge finds what no promise mentions" {
+    let source = WORDS.trim()
+    for p in ["\n", OPEN, NONE, OTHER, PROMISE] { source.push(p) }
+    let missed: Vec<str> = []
+    for t in tholin.challenge(tholin.checked(source)?) { if t.caught == tholin.Caught.Nobody { missed.push("${t.rule}: ${t.instead}") } }
+    // The promise never says a guest invited for this week gets in, and never explains who to refuse.
+    assert missed.contains("Open: Door.refuse")
+    assert missed.contains("None: Door.open with Week.now")
+}
