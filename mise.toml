@@ -1,5 +1,6 @@
 [tools]
 "github:anomalyco/blood" = "0.0.24"
+clang = "22.1.8"
 
 [tasks.build]
 description = "Build the tholin compiler into bin/"
@@ -17,6 +18,6 @@ depends = ["build"]
 run = [
   "cd tholin && blood check && blood test",
   "for f in examples/cutroom/policy/*.tholin; do bin/tholin build $f --verify || exit 1; bin/tholin challenge $f || exit 1; done",
-  "cd examples/cutroom && blood check && blood test",
+  "cd examples/cutroom && blood pkg fetch && blood check && blood test",
   "scripts/refusals.sh",
 ]

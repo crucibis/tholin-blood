@@ -21,14 +21,14 @@ pub fn decide_request_send(note: Note, live: Cut, saved: Option<Cut>) -> Done {
 
 ## Try it
 
-You need [mise](https://mise.jdx.dev) and Clang 16 or later. `mise install` fetches the pinned Blood compiler.
+You need Git and [mise](https://mise.jdx.dev). `mise install` fetches the pinned Blood compiler and the Clang it links with.
 
 ```sh
 mise install
 mise run test
 bin/tholin check examples/cutroom/policy/delivery.tholin
 bin/tholin challenge examples/cutroom/policy/delivery.tholin
-cd examples/cutroom && blood run cutroom.main -- mark replace send
+cd examples/cutroom && mise exec -- blood run cutroom.main -- mark replace send
 ```
 
 After editing a `.tholin` file, run `mise run gen`.
