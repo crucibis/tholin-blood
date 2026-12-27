@@ -33,6 +33,15 @@ cd examples/cutroom && mise exec -- blood run cutroom.main -- mark replace send
 
 After editing a `.tholin` file, run `mise run gen`.
 
+## Use it in another project
+
+Each release has a `tholin` binary for Linux x86-64. Pin it in the project's `mise.toml`, then run `mise install`:
+
+```toml
+[tools]
+"github:hatchnine/tholin-blood" = "0.1.0"
+```
+
 ## What Blood adds
 
 | In the policy | In Blood | What that buys |
