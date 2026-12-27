@@ -10,14 +10,14 @@ run = "mkdir -p ../bin && blood build tholin.main -o ../bin/tholin"
 [tasks.gen]
 description = "Regenerate the example's Blood from its policies"
 depends = ["build"]
-run = "for f in examples/cutroom/policy/*.tholin; do bin/tholin build $f; done"
+run = "bin/tholin build examples/cutroom/policy"
 
 [tasks.test]
 description = "Test the compiler, the example and what Blood must refuse"
 depends = ["build"]
 run = [
   "cd tholin && blood check && blood test",
-  "for f in examples/cutroom/policy/*.tholin; do bin/tholin build $f --verify || exit 1; bin/tholin challenge $f || exit 1; done",
+  "bin/tholin verify examples/cutroom/policy",
   "cd examples/cutroom && blood pkg fetch && blood check && blood test",
   "scripts/refusals.sh",
 ]

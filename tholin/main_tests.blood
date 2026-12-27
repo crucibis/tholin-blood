@@ -1,0 +1,89 @@
+namespace tholin.tests
+
+const HOLDS: str = "promise \"Only this week\"\n whenever a guest is admitted for a week\n then the guest's week is this one\n and the week is the guest's week\npromise \"This week gets in\"\n when someone lets a guest in\n if the guest's week is this one\n then the guest is admitted for a week\npromise \"Refused for a reason\"\n whenever a guest is refused\n then exactly one of\n  the guest has no week\n  the guest's week is another one\n"
+
+priv fn door(promises: str) -> str {
+    let source = WORDS.trim()
+    for p in ["\n", OPEN, NONE, OTHER, promises.clone()] { source.push(p) }
+    source
+}
+
+priv fn tholin_run(verb: str, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    tholin.run(tholin.Args { verb: verb.clone(), file: path.clone(), verify: false })?
+}
+
+/// A folder holding one policy that holds, with its Blood.
+priv fn built() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("policy")?
+    std.sys.write_text("policy/door.tholin", door(HOLDS))?
+    std.sys.write_text("policy/package.blood", "Package { name: \"policy\" }\n")?
+    assert tholin_run("build", "policy")? == 0
+}
+
+test "build writes the Blood of every policy in a folder" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("policy")?
+        std.sys.write_text("policy/door.tholin", door(HOLDS))?
+        std.sys.write_text("policy/gate.tholin", door(HOLDS))?
+        assert tholin_run("build", "policy")? == 0
+        assert std.sys.Fs.exists("policy/door.blood")? && std.sys.Fs.exists("policy/gate.blood")?
+    }
+}
+
+test "verify accepts a folder whose policies hold and whose Blood is current" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        built()?
+        assert tholin_run("verify", "policy")? == 0
+        assert tholin_run("verify", "policy/")? == 0
+    }
+}
+
+test "verify refuses stale or missing Blood" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        built()?
+        std.sys.write_text("policy/door.blood", "namespace door\n")?
+        assert tholin_run("verify", "policy")? == 1
+        built()?
+        std.sys.write_text("policy/extra.tholin", door(HOLDS))?
+        assert tholin_run("verify", "policy")? == 1
+        assert !std.sys.Fs.exists("policy/extra.blood")?
+    }
+}
+
+test "verify refuses a rule that could change without any promise noticing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("policy")?
+        std.sys.write_text("policy/door.tholin", door(PROMISE))?
+        assert tholin_run("build", "policy")? == 0
+        assert tholin_run("verify", "policy")? == 1
+    }
+}
+
+test "verify refuses Blood that no policy generates" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        built()?
+        std.sys.write_text("policy/mint.blood", "namespace door\n")?
+        assert tholin_run("verify", "policy")? == 1
+    }
+}
+
+test "a folder with no policy is a mistake, not a pass" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("policy")?
+        assert tholin_run("verify", "policy")? == 2
+    }
+}
+
+test "verify refuses a hand-written model or a subfolder" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        built()?
+        std.sys.write_text("policy/door_model.blood", "namespace door\n")?
+        assert tholin_run("verify", "policy")? == 1
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        built()?
+        std.sys.Fs.make_dir_all("policy/more")?
+        std.sys.write_text("policy/more/mint.blood", "namespace door\n")?
+        assert tholin_run("verify", "policy")? == 1
+    }
+}
