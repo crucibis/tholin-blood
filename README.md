@@ -70,3 +70,7 @@ The compiler and the example are separate Blood projects, so broken generated co
 ## Not here yet
 
 Comparing a proposal with an approved policy, the older three-file policies, the self-hosted parser, and the proposed facts form with several results per rule. Names in generated code aren't checked against Blood's keywords. Blood is pre-alpha, so expect to regenerate and fix things when the pinned version changes.
+
+## License
+
+[MIT](LICENSE)
